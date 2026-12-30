@@ -6844,7 +6844,7 @@
 
         /* Decode one rectangular region of a canvas with the bundled ZXing
            bitmap pipeline (same as the photo flow, TRY_HARDER on). */
-        function decodeRegion(canvas, sx, sy, sw, sh) {
+        function decodeRegion(canvas, sx, sy, sw, sh, enhance) {
           var Z = window.ZXing;
           var c = document.createElement("canvas");
           c.width = sw;
@@ -6852,13 +6852,57 @@
           var cx = c.getContext("2d");
           cx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
           var px = cx.getImageData(0, 0, sw, sh).data;
-          var lum = new Uint8ClampedArray(sw * sh);
-          for (var i = 0, n = sw * sh; i < n; i++) {
+          var n = sw * sh;
+          var lum = new Uint8ClampedArray(n);
+          for (var i = 0; i < n; i++) {
             lum[i] = (px[i * 4] + (px[i * 4 + 1] << 1) + px[i * 4 + 2]) >> 2;
+          }
+          if (enhance) {
+            /* Contrast stretch: screen photos and dim warehouse shots squash
+               the barcode into a narrow grey band; stretching the luminance
+               range back out is what let the QR on dim labels decode. */
+            var mn = 255, mx = 0;
+            for (var j = 0; j < n; j += 7) { if (lum[j] < mn) mn = lum[j]; if (lum[j] > mx) mx = lum[j]; }
+            if (mx - mn > 30) {
+              var sc = 255 / (mx - mn);
+              for (var k = 0; k < n; k++) {
+                var v = (lum[k] - mn) * sc;
+                lum[k] = v < 0 ? 0 : v > 255 ? 255 : v;
+              }
+            }
           }
           var bitmap = new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.RGBLuminanceSource(lum, sw, sh)));
           var res = zxingReader().decodeBitmap(bitmap);
           return res && res.getText ? res.getText() : "";
+        }
+
+        /* Crop one region of the source canvas, upscale it x2 when small
+           (a QR in the corner of a full-frame photo is tiny at 1x), and
+           decode it with contrast enhancement. */
+        function decodeCrop(canvas, fx, fy, fw, fh) {
+          var w = canvas.width, h = canvas.height;
+          var sx = Math.round(w * fx), sy = Math.round(h * fy);
+          var sw = Math.round(w * fw), sh = Math.round(h * fh);
+          if (sw < 8 || sh < 8) return "";
+          var up = sw < 1300 ? 2 : 1;
+          var c = document.createElement("canvas");
+          c.width = sw * up;
+          c.height = sh * up;
+          var cx = c.getContext("2d");
+          cx.imageSmoothingEnabled = true;
+          cx.drawImage(canvas, sx, sy, sw, sh, 0, 0, c.width, c.height);
+          return decodeRegion(c, 0, 0, c.width, c.height, true);
+        }
+
+        function rotated(canvas, deg) {
+          var c = document.createElement("canvas");
+          if (deg === 90 || deg === 270) { c.width = canvas.height; c.height = canvas.width; }
+          else { c.width = canvas.width; c.height = canvas.height; }
+          var cx = c.getContext("2d");
+          cx.translate(c.width / 2, c.height / 2);
+          cx.rotate(deg * Math.PI / 180);
+          cx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+          return c;
         }
 
         /* The on-screen scan frame sits centred at (50%, 42%) of the picture;
@@ -6881,9 +6925,35 @@
         function decodeCanvas(canvas) {
           var w = canvas.width, h = canvas.height;
           if (!w || !h || !hasZxing()) return "";
-          try { var v = decodeRegion(canvas, 0, 0, w, h); if (v) return v; } catch (e) {}
+          var v = "";
+          try { v = decodeRegion(canvas, 0, 0, w, h, false); if (v) return v; } catch (e) {}
           var r = centerCropRect(w, h);
-          try { return decodeRegion(canvas, r.x, r.y, r.w, r.h); } catch (e) { return ""; }
+          try { v = decodeRegion(canvas, r.x, r.y, r.w, r.h, false); if (v) return v; } catch (e) {}
+          /* Enhanced crops: rescue dim / screen-shot / small-QR photos. The
+             waybill QR often survives when the 1D barcode does not. */
+          var regions = [
+            [0.04, 0.04, 0.92, 0.88],
+            [0.50, 0.52, 0.50, 0.48],
+            [0.50, 0.00, 0.50, 0.52],
+            [0.00, 0.52, 0.52, 0.48],
+            [0.00, 0.00, 0.52, 0.52]
+          ];
+          for (var i = 0; i < regions.length; i++) {
+            try {
+              v = decodeCrop(canvas, regions[i][0], regions[i][1], regions[i][2], regions[i][3]);
+              if (v) return v;
+            } catch (e) {}
+          }
+          /* Sideways labels: HUI often photographs parcels rotated. */
+          var degs = [90, 180, 270];
+          for (var d = 0; d < degs.length; d++) {
+            try {
+              var rc = rotated(canvas, degs[d]);
+              v = decodeRegion(rc, 0, 0, rc.width, rc.height, true);
+              if (v) return v;
+            } catch (e) {}
+          }
+          return "";
         }
 
         function openScanner() {
@@ -7046,7 +7116,7 @@
               var w = img.naturalWidth || img.width;
               var h = img.naturalHeight || img.height;
               if (!w || !h) { URL.revokeObjectURL(url); photoFail(); return; }
-              var scale = Math.min(1, 1600 / Math.max(w, h));
+              var scale = Math.min(1, 2400 / Math.max(w, h));
               var cw = Math.max(1, Math.round(w * scale));
               var ch = Math.max(1, Math.round(h * scale));
               var canvas = document.createElement("canvas");
