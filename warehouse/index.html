@@ -6622,6 +6622,8 @@
 ];
     </script>
     <script src="assets/zxing.min.js"></script>
+    <script src="assets/zxing_wasm.js"></script>
+    <script src="assets/zxing_wasm_b64.js"></script>
     <script>
       (function () {
         "use strict";
@@ -7039,7 +7041,15 @@
           stillBusy = false;
           if (!scanning) return;
           if (hit) { onScanHit(hit); return; }
-          if (manual) flashScanTip("这一帧没读到条码：让条码占满框、拿稳手机，再按一次。");
+          if (manual && typeof canvas !== "undefined" && canvas) {
+            flashScanTip("正在用加强引擎再试这一帧…");
+            decodeCanvasWasm(canvas).then(function (wv) {
+              if (!scanning) return;
+              if (wv) { onScanHit(wv); return; }
+              flashScanTip("这一帧没读到条码：让条码占满框、拿稳手机，再按一次。");
+            });
+            return;
+          }
         }
 
         /* Fast path: native BarcodeDetector (Android Chrome etc.) */
@@ -7110,6 +7120,97 @@
         document.getElementById("scanCancel").addEventListener("click", stopScan);
         document.getElementById("scanStill").addEventListener("click", function () { grabStill(true); });
 
+
+        /* ---------- strong engine: zxing-cpp compiled to WebAssembly ----------
+           The bundled ZXing JS reader misses dense Code 128 bars and small
+           QR codes on real waybill photos. The WASM build of zxing-cpp is far
+           stronger (it is the engine that read the Yitao label's QR offline).
+           The .wasm ships base64-embedded (assets/zxing_wasm_b64.js) so the
+           page stays fully self-contained. Used as the deep fallback for the
+           photo flow and for live-scan stills. */
+        var wasmModulePromise = null;
+        function wasmReady() {
+          if (!window.ZXingWASM || !window.ZXING_WASM_B64) return Promise.resolve(null);
+          if (!wasmModulePromise) {
+            try {
+              var bin = atob(window.ZXING_WASM_B64);
+              var bytes = new Uint8Array(bin.length);
+              for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              window.ZXingWASM.setZXingModuleOverrides({ wasmBinary: bytes.buffer });
+              wasmModulePromise = window.ZXingWASM.prepareZXingModule({ fireImmediately: true });
+            } catch (e) { return Promise.resolve(null); }
+          }
+          return wasmModulePromise;
+        }
+        var WASM_FORMATS = ["Code128", "Code39", "Code93", "EAN-13", "EAN-8", "UPC-A", "UPC-E", "ITF", "QRCode", "DataMatrix", "PDF417"];
+        function wasmRead(imageData) {
+          return wasmReady().then(function (mod) {
+            if (!mod) return "";
+            return window.ZXingWASM.readBarcodes(imageData, {
+              tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true,
+              formats: WASM_FORMATS, maxNumberOfSymbols: 1
+            }).then(function (res) {
+              if (res && res.length && res[0].isValid && res[0].text) return res[0].text;
+              return "";
+            }).catch(function () { return ""; });
+          }).catch(function () { return ""; });
+        }
+        /* Enhanced (contrast-stretched grayscale) copy of a canvas region,
+           upscaled x2 when small — the exact recipe that rescued the QR on
+           the dim Yitao label photo. */
+        function enhancedCanvas(canvas, fx, fy, fw, fh) {
+          var w = canvas.width, h = canvas.height;
+          var sx = Math.round(w * fx), sy = Math.round(h * fy);
+          var sw = Math.max(8, Math.round(w * fw)), sh = Math.max(8, Math.round(h * fh));
+          var up = sw < 1300 ? 2 : 1;
+          var c = document.createElement("canvas");
+          c.width = sw * up; c.height = sh * up;
+          var cx = c.getContext("2d");
+          cx.drawImage(canvas, sx, sy, sw, sh, 0, 0, c.width, c.height);
+          var id = cx.getImageData(0, 0, c.width, c.height);
+          var px = id.data, n = c.width * c.height;
+          var mn = 255, mx = 0, i, v;
+          for (i = 0; i < n; i += 7) {
+            v = (px[i * 4] + (px[i * 4 + 1] << 1) + px[i * 4 + 2]) >> 2;
+            if (v < mn) mn = v; if (v > mx) mx = v;
+          }
+          var sc = mx - mn > 30 ? 255 / (mx - mn) : 1;
+          for (i = 0; i < n; i++) {
+            v = (px[i * 4] + (px[i * 4 + 1] << 1) + px[i * 4 + 2]) >> 2;
+            v = Math.round((v - mn) * sc);
+            v = v < 0 ? 0 : v > 255 ? 255 : v;
+            px[i * 4] = v; px[i * 4 + 1] = v; px[i * 4 + 2] = v;
+          }
+          cx.putImageData(id, 0, 0);
+          return c;
+        }
+        function decodeCanvasWasm(canvas) {
+          var attempts = [];
+          function full(cnv) {
+            return cnv.getContext("2d").getImageData(0, 0, cnv.width, cnv.height);
+          }
+          attempts.push(function () { return wasmRead(full(canvas)); });
+          var regions = [
+            [0.04, 0.04, 0.92, 0.88],
+            [0.52, 0.60, 0.44, 0.38],
+            [0.50, 0.52, 0.50, 0.48],
+            [0.00, 0.52, 0.52, 0.48],
+            [0.50, 0.00, 0.50, 0.52],
+            [0.00, 0.00, 0.52, 0.52]
+          ];
+          regions.forEach(function (r) {
+            attempts.push(function () {
+              var c = enhancedCanvas(canvas, r[0], r[1], r[2], r[3]);
+              return wasmRead(full(c));
+            });
+          });
+          var chain = Promise.resolve("");
+          attempts.forEach(function (fn) {
+            chain = chain.then(function (v) { return v || fn(); });
+          });
+          return chain;
+        }
+
         /* ---------- photo: try to read the barcode from the picture ---------- */
         /* Every path through the photo flow ends in visible feedback:
            the confirm bar on success, or photoFail's notice + manual input. */
@@ -7141,8 +7242,12 @@
               ctx.drawImage(img, 0, 0, cw, ch);
               URL.revokeObjectURL(url);
               var v = decodeCanvas(canvas);
-              if (v) offerConfirm(v, "已从照片里读到单号，请核对后点「确认查询」。");
-              else photoFail();
+              if (v) { offerConfirm(v, "已从照片里读到单号，请核对后点「确认查询」。"); return; }
+              showMsg("正在深度识别（加强引擎）…", "info");
+              decodeCanvasWasm(canvas).then(function (wv) {
+                if (wv) offerConfirm(wv, "已从照片里读到单号，请核对后点「确认查询」。");
+                else photoFail();
+              });
             } catch (e) {
               URL.revokeObjectURL(url);
               photoFail();
