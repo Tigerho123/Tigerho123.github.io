@@ -6689,7 +6689,7 @@
 
         function cardHtml(r) {
           var photoHtml = r.img
-            ? '<img class="card-photo" src="' + esc("assets/" + r.img) + '" alt="' + esc(r.product) + '" loading="lazy" />'
+            ? '<img class="card-photo" src="' + esc(String(r.img).indexOf("data:") === 0 ? r.img : "assets/" + r.img) + '" alt="' + esc(r.product) + '" loading="lazy" />'
             : '<div class="card-no-photo">无图片</div>';
           var cons = r.consolidated_no
             ? '<span class="num">' + esc(r.consolidated_no) + "</span>" + (r.consolidator ? ' <span class="sub">（' + esc(r.consolidator) + "）</span>" : "")
