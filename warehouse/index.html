@@ -6844,7 +6844,7 @@
 
         /* Decode one rectangular region of a canvas with the bundled ZXing
            bitmap pipeline (same as the photo flow, TRY_HARDER on). */
-        function decodeRegion(canvas, sx, sy, sw, sh, enhance) {
+        function decodeRegion(canvas, sx, sy, sw, sh, enhance, alt) {
           var Z = window.ZXing;
           var c = document.createElement("canvas");
           c.width = sw;
@@ -6871,7 +6871,8 @@
               }
             }
           }
-          var bitmap = new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.RGBLuminanceSource(lum, sw, sh)));
+          var src = new Z.RGBLuminanceSource(lum, sw, sh);
+          var bitmap = new Z.BinaryBitmap(alt ? new Z.GlobalHistogramBinarizer(src) : new Z.HybridBinarizer(src));
           var res = zxingReader().decodeBitmap(bitmap);
           return res && res.getText ? res.getText() : "";
         }
@@ -6879,7 +6880,7 @@
         /* Crop one region of the source canvas, upscale it x2 when small
            (a QR in the corner of a full-frame photo is tiny at 1x), and
            decode it with contrast enhancement. */
-        function decodeCrop(canvas, fx, fy, fw, fh) {
+        function decodeCrop(canvas, fx, fy, fw, fh, alt) {
           var w = canvas.width, h = canvas.height;
           var sx = Math.round(w * fx), sy = Math.round(h * fy);
           var sw = Math.round(w * fw), sh = Math.round(h * fh);
@@ -6891,7 +6892,7 @@
           var cx = c.getContext("2d");
           cx.imageSmoothingEnabled = true;
           cx.drawImage(canvas, sx, sy, sw, sh, 0, 0, c.width, c.height);
-          return decodeRegion(c, 0, 0, c.width, c.height, true);
+          return decodeRegion(c, 0, 0, c.width, c.height, true, alt);
         }
 
         function rotated(canvas, deg) {
@@ -6941,6 +6942,20 @@
           for (var i = 0; i < regions.length; i++) {
             try {
               v = decodeCrop(canvas, regions[i][0], regions[i][1], regions[i][2], regions[i][3]);
+              if (v) return v;
+            } catch (e) {}
+          }
+          /* Deep scan: overlapping tiles, each upscaled and enhanced, both
+             binarizers. A small QR in one corner of a big photo only becomes
+             findable when its tile is blown up on its own. */
+          var tiles = [];
+          var cols = [0, 0.28, 0.56], rows = [0, 0.24, 0.48, 0.68];
+          for (var ti = 0; ti < cols.length; ti++)
+            for (var tj = 0; tj < rows.length; tj++)
+              tiles.push([cols[ti], rows[tj], 0.44, 0.34]);
+          for (var t = 0; t < tiles.length; t++) {
+            try {
+              v = decodeCrop(canvas, tiles[t][0], tiles[t][1], tiles[t][2], tiles[t][3], t % 2 === 1);
               if (v) return v;
             } catch (e) {}
           }
